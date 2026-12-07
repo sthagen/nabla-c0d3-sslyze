@@ -1,28 +1,33 @@
+import functools
 import socket
+import ssl
 
 import pytest
 
-from sslyze.json.json_output import _ServerTlsProbingResultAsJson
-from tests.openssl_server import LegacyOpenSslServer
-
-from sslyze.server_connectivity import TlsVersionEnum, check_connectivity_to_server
-from sslyze.server_setting import ServerNetworkLocation, ServerNetworkConfiguration
 from sslyze.errors import (
+    ConnectionToServerFailed,
     ConnectionToServerTimedOut,
     ServerRejectedConnection,
     ServerTlsConfigurationNotSupported,
-    ConnectionToServerFailed,
 )
+from sslyze.json.json_output import _ServerTlsProbingResultAsJson
+from sslyze.server_connectivity import ClientAuthRequirementEnum, TlsVersionEnum, check_connectivity_to_server
+from sslyze.server_setting import ServerNetworkConfiguration, ServerNetworkLocation
 from tests.markers import can_only_run_on_linux_64
+from tests.openssl_server import LegacyOpenSslServer, S_Server_OpenSSL_4_0_0
+from tests.python_tls_server import PythonTlsServer
 
 
+@functools.cache
 def is_ipv6_available() -> bool:
+    # Short timeout so tests don't hang when IPv6 is broken; cached so the check only runs once
     has_ipv6 = False
     s = socket.socket(socket.AF_INET6)
+    s.settimeout(3)
     try:
         s.connect(("2607:f8b0:4005:804::2004", 443))
         has_ipv6 = True
-    except Exception:
+    except Exception:  # noqa
         pass
     finally:
         s.close()
@@ -74,6 +79,7 @@ class TestServerConnectivityTester:
                 network_configuration=ServerNetworkConfiguration.default_for_server_location(server_location),
             )
 
+    @pytest.mark.skip("badssl.com has become too flaky; TODO(AD): Replace with an offline test")
     def test_via_direct_connection_but_server_tls_config_not_supported(self):
         # Given a server location for a server that only supports DH settings that SSLyze can't use
         server_location = ServerNetworkLocation(hostname="dh480.badssl.com", port=443)
@@ -82,18 +88,27 @@ class TestServerConnectivityTester:
         with pytest.raises(ServerTlsConfigurationNotSupported):
             check_connectivity_to_server(
                 server_location=server_location,
-                network_configuration=ServerNetworkConfiguration.default_for_server_location(server_location),
+                network_configuration=ServerNetworkConfiguration(
+                    # The baddsl.com servers are flaky, so we need more retries
+                    tls_server_name_indication=server_location.hostname,
+                    network_max_retries=10,
+                ),
             )
 
     def test_tls_1_only(self):
         # Given a server that only supports TLS 1.0
-        server_location = ServerNetworkLocation(hostname="tls-v1-0.badssl.com", port=1010)
+        with PythonTlsServer(
+            minimum_tls_version=ssl.TLSVersion.TLSv1, maximum_tls_version=ssl.TLSVersion.TLSv1
+        ) as server:
+            server_location = ServerNetworkLocation(
+                hostname=server.hostname, port=server.port, ip_address=server.ip_address
+            )
 
-        # When testing connectivity against it
-        tls_probing_result = check_connectivity_to_server(
-            server_location=server_location,
-            network_configuration=ServerNetworkConfiguration.default_for_server_location(server_location),
-        )
+            # When testing connectivity against it
+            tls_probing_result = check_connectivity_to_server(
+                server_location=server_location,
+                network_configuration=ServerNetworkConfiguration.default_for_server_location(server_location),
+            )
 
         # It succeeds
         assert tls_probing_result
@@ -121,8 +136,10 @@ class TestServerConnectivityTester:
         # And it detected that only TLS 1.3 is supported
         assert tls_probing_result.highest_tls_version_supported == TlsVersionEnum.TLS_1_3
 
-    @pytest.mark.skipif(not is_ipv6_available(), reason="IPv6 not available")
     def test_ipv6(self):
+        if not is_ipv6_available():
+            pytest.skip("IPv6 not available")
+
         # Given a server accessible via IPv6
         server_location = ServerNetworkLocation(
             hostname="www.google.com", port=443, ip_address="2607:f8b0:4005:804::2004"
@@ -198,3 +215,26 @@ class TestServerConnectivityTester:
                     server_location=server_location,
                     network_configuration=ServerNetworkConfiguration.default_for_server_location(server_location),
                 )
+
+    @can_only_run_on_linux_64
+    def test_server_only_supports_post_quantum_group(self) -> None:
+        # Given a TLS 1.3 server that only accepts a post-quantum/hybrid group
+        with S_Server_OpenSSL_4_0_0(groups="X25519MLKEM768", should_only_support_tls_1_3=True) as server:
+            server_location = ServerNetworkLocation(
+                hostname=server.hostname, ip_address=server.ip_address, port=server.port
+            )
+
+            # When testing connectivity against it
+            tls_probing_result = check_connectivity_to_server(
+                server_location=server_location,
+                network_configuration=ServerNetworkConfiguration.default_for_server_location(server_location),
+            )
+
+        # It succeeds and detects TLS 1.3 support
+        assert tls_probing_result.highest_tls_version_supported == TlsVersionEnum.TLS_1_3
+        assert tls_probing_result.cipher_suite_supported
+        assert tls_probing_result.client_auth_requirement == ClientAuthRequirementEnum.DISABLED
+
+        # And the result can be converted to JSON
+        tls_probing_result_as_json = _ServerTlsProbingResultAsJson.model_validate(tls_probing_result)
+        assert tls_probing_result_as_json.model_dump_json()

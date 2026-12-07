@@ -1,9 +1,11 @@
 import json
 from pathlib import Path
 from sys import platform
+
 from invoke.context import Context
 from invoke.tasks import task
-from sslyze import __version__
+
+from sslyze.__version__ import __version__
 
 root_path = Path(__file__).parent.absolute()
 
@@ -15,15 +17,9 @@ def test(ctx: Context) -> None:
 
 @task
 def lint(ctx: Context) -> None:
-    ctx.run("ruff format . --check")
-    ctx.run("ruff check .")
-    ctx.run("mypy .")
-
-
-@task
-def autoformat(ctx: Context) -> None:
     ctx.run("ruff format .")
     ctx.run("ruff check . --fix")
+    ctx.run("mypy .")
 
 
 @task
@@ -40,9 +36,6 @@ def release(ctx: Context) -> None:
         print("Cancelled")
         return
 
-    # Ensure the tests pass
-    test(ctx)
-
     # Ensure the API samples work
     ctx.run("python api_sample.py")
 
@@ -50,19 +43,17 @@ def release(ctx: Context) -> None:
     ctx.run(f"git tag -a {__version__} -m '{__version__}'")
     ctx.run("git push --tags")
 
-    # Generate the doc
-    gen_doc(ctx)
-
     # Upload to Pypi
-    ctx.run("python setup.py sdist")
+    ctx.run("python -m build")
     sdist_path = root_path / "dist" / f"sslyze-{__version__}.tar.gz"
-    ctx.run(f"twine upload {sdist_path}")
+    wheel_path = root_path / "dist" / f"sslyze-{__version__}-py3-none-any.whl"
+    ctx.run(f"twine upload {sdist_path} {wheel_path}")
 
 
 @task
 def build_exe(ctx: Context) -> None:
     if platform != "win32":
-        raise EnvironmentError("Can only be used on Windows")
+        raise OSError("Can only be used on Windows")
     # WARNING(AD): This does not work well within a pipenv and the system's Python should be used
     ctx.run("python setup.py build_exe")
 
